@@ -28,6 +28,17 @@ def _reduce_op_to_native(op):
     """Normalize Adapter reduction values without changing their public representation."""
     if isinstance(op, ReduceOp):
         op = op.op
+    if isinstance(op, ReduceOp.RedOpType):
+        supported_ops = {
+            ReduceOp.RedOpType.SUM: 'sum',
+            ReduceOp.RedOpType.AVG: 'avg',
+            ReduceOp.RedOpType.PRODUCT: 'prod',
+            ReduceOp.RedOpType.MIN: 'min',
+            ReduceOp.RedOpType.MAX: 'max',
+        }
+        if op in supported_ops:
+            return supported_ops[op]
+        raise ValueError(f"Unsupported reduction operation: {op}")
     if isinstance(op, Integral) and not isinstance(op, bool):
         if op == ReduceOp.AVG:
             return 'avg'
