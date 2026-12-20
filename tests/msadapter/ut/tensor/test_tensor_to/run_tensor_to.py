@@ -135,6 +135,35 @@ class TestTensorTo(unittest.TestCase):
         self.cmp_device(y, other._ms_device)
         assert y.dtype == other.dtype
 
+        self.test_cpu_transfer_hccl_shape_buffers()
+
+    def test_cpu_transfer_hccl_shape_buffers(self):        """
+        Feature: Tensor.cpu transfer for collective outputs.
+        Description: Move integer, boolean, non-contiguous and empty NPU tensors to CPU.
+        Expectation: Preserve values and gradient metadata for supported dtypes.
+        """
+        shape_values = Tensor([[1, 2], [3, 4]], torch.int64).to("npu")
+        host_values = shape_values.cpu()
+        assert host_values.tolist() == [[1, 2], [3, 4]]
+        assert host_values.dtype == torch.int64
+        assert host_values.device.type == "cpu"
+
+        bool_values = Tensor([True, False], torch.bool).to("npu")
+        host_bool = bool_values.cpu()
+        assert host_bool.tolist() == [True, False]
+        assert host_bool.dtype == torch.bool
+
+        transposed = shape_values.transpose(0, 1)
+        host_transposed = transposed.cpu()
+        assert host_transposed.tolist() == [[1, 3], [2, 4]]
+
+        empty_values = Tensor([], torch.int64).to("npu")
+        assert empty_values.cpu().numel() == 0
+
+        gradient = Tensor([1.0, 2.0], torch.float32, requires_grad=True).to("npu")
+        host_gradient = gradient.cpu()
+        assert host_gradient.tolist() == [1.0, 2.0]
+        assert host_gradient.requires_grad
     def cmp_device(self, actual, expected):
         if MS271:
             assert expected in actual._ms_device

@@ -443,7 +443,9 @@ def move_to_cuda(self, non_blocking=False):
 
 @register_to_tensor(func_name="cpu")
 def move_to_cpu(self, non_blocking=False):
-    return self.contiguous().move_to("CPU")
+    if MS271 and not self.is_floating_point() and self.dtype not in (mindspore.complex64, mindspore.complex128):
+        return _ms_to(self, device="CPU", non_blocking=non_blocking)
+    return self.to("cpu", non_blocking=non_blocking)
 
 @register_to_tensor
 def size(self, dim=None):
