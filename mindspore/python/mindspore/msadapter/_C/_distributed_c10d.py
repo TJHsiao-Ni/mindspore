@@ -6,6 +6,7 @@ import msadapter
 from msadapter import Tensor
 from msadapter.distributed import Store, TCPStore
 from msadapter.distributed.c10d import Backend, ReduceOp
+from msadapter.distributed.c10d.types import _reduce_op_to_native
 
 
 class ProcessGroup:
@@ -59,20 +60,24 @@ class ProcessGroupGloo(Backend):
             gathered.append(pickle.loads(data))
         stacked = msadapter.stack(gathered)
 
-        reduce_op = opts.reduceOp
-        if reduce_op == ReduceOp.SUM:
+        reduce_op = _reduce_op_to_native(opts.reduceOp)
+        if reduce_op == 'sum':
             result = stacked.sum(dim=0)
-        elif reduce_op == ReduceOp.MAX:
+        elif reduce_op == 'avg':
+            if not stacked.is_floating_point() and not stacked.is_complex():
+                raise RuntimeError("ReduceOp.AVG requires floating-point or complex tensors")
+            result = stacked.mean(dim=0)
+        elif reduce_op == 'max':
             if stacked.dtype == msadapter.int32:
                 result = stacked.to(msadapter.int64).max(dim=0).values.to(msadapter.int32)
             else:
                 result = stacked.max(dim=0).values
-        elif reduce_op == ReduceOp.MIN:
+        elif reduce_op == 'min':
             if stacked.dtype == msadapter.int32:
                 result = stacked.to(msadapter.int64).min(dim=0)[0].to(msadapter.int32)
             else:
                 result = stacked.min(dim=0)[0]
-        elif reduce_op == ReduceOp.PRODUCT:
+        elif reduce_op == 'prod':
             result = stacked.prod(dim=0)
         else:
             raise ValueError(f'Unsupported reduce operation: {reduce_op}')
