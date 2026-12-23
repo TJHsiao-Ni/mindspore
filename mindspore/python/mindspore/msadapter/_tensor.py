@@ -5,6 +5,7 @@
 # pylint: disable=protected-access,redefined-outer-name
 import math
 import warnings
+from inspect import signature
 from types import FunctionType, MethodType
 from typing import Sequence, List
 import numpy as np
@@ -38,7 +39,7 @@ from .ops import (transpose, mean, repeat_interleave, unsqueeze, pow, clamp,
                   matmul, mul, ne, absolute, amax, equal, nan_to_num, addcdiv,
                   addcmul, lerp, triu, as_strided, add as _add, unflatten as _unflatten,
                   unfold as _unfold, topk)
-from .ops.other import _diff_impl
+from .ops.other import _diff_bind_method, _diff_dispatch
 from .ops._promotion import normalize_scalar
 from .ops._inner import get_item, standardize_device
 from .ops.pointwise import real as _real, imag as _imag
@@ -491,9 +492,12 @@ def narrow(self, dim, start, length):
     return tensor
 
 @register_to_tensor
-def diff(self, n=1, dim=-1, prepend=None, append=None):
+def diff(*args, **kwargs):
     """Compute the n-th discrete difference along a dimension."""
-    return _diff_impl(self, n, dim, prepend, append)
+    return _diff_dispatch(diff, args, kwargs, method=True)
+
+
+diff.__signature__ = signature(_diff_bind_method)
 
 @register_to_tensor
 def __deepcopy__(self, memo):

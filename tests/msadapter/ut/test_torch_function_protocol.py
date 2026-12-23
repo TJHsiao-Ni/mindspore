@@ -86,6 +86,19 @@ class TorchFunctionTensor(_SubclassBase):
         return _delegate_local(cls, func, args, kwargs)
 
 
+class DiffOnlyTensor(_SubclassBase):
+    """Subclass overriding only the ``torch.diff`` API dispatch."""
+
+    calls = []
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        cls.calls.append((func, types, args, kwargs or {}))
+        if func not in (msa.diff, msa.Tensor.diff):
+            return NotImplemented
+        return _delegate_local(cls, func, args, kwargs)
+
+
 class TorchDispatchTensor(_SubclassBase):
     """Subclass overriding the Torch ``__torch_dispatch__`` protocol."""
 
@@ -432,11 +445,11 @@ def test_diff_call_forms_match_reference():
     np.testing.assert_array_equal(result.asnumpy(), [-3])
 
 
-def test_diff_dispatches_subclass_through_core_bridge():
+def test_diff_dispatches_subclass_at_api_boundary():
     """
-    Feature: ``diff`` subclass dispatch via the core protocol bridge.
+    Feature: ``diff`` API-level ``__torch_function__`` dispatch.
     Description: Call module-level ``diff`` and ``Tensor.diff`` on a ``__torch_function__`` subclass.
-    Expectation: The underlying core operations dispatch to the hook and outputs keep the subclass.
+    Expectation: The hook receives the diff callable once and outputs keep the subclass.
     """
     TorchFunctionTensor.calls.clear()
     x = TorchFunctionTensor(msa.tensor([1, 3, 2], dtype=msa.int64))
@@ -444,17 +457,119 @@ def test_diff_dispatches_subclass_through_core_bridge():
     result = msa.diff(x)
     assert isinstance(result, TorchFunctionTensor)
     np.testing.assert_array_equal(result._local_tensor.asnumpy(), [2, -1])
-    assert TorchFunctionTensor.calls
-    assert all(func is not msa.diff and func is not msa.Tensor.diff
-               for func, _, _, _ in TorchFunctionTensor.calls)
+    assert len(TorchFunctionTensor.calls) == 1
+    func, types, args, kwargs = TorchFunctionTensor.calls[0]
+    assert func is msa.diff
+    assert types == (TorchFunctionTensor,)
+    assert len(args) == 1 and args[0] is x
+    assert kwargs == {}
 
     TorchFunctionTensor.calls.clear()
     result = x.diff(n=1, dim=-1)
     assert isinstance(result, TorchFunctionTensor)
     np.testing.assert_array_equal(result._local_tensor.asnumpy(), [2, -1])
-    assert TorchFunctionTensor.calls
-    assert all(func is not msa.diff and func is not msa.Tensor.diff
-               for func, _, _, _ in TorchFunctionTensor.calls)
+    assert len(TorchFunctionTensor.calls) == 1
+    func, types, args, kwargs = TorchFunctionTensor.calls[0]
+    assert func is msa.Tensor.diff
+    assert types == (TorchFunctionTensor,)
+    assert len(args) == 1 and args[0] is x
+    assert kwargs == {"n": 1, "dim": -1}
+
+
+def test_diff_preserves_original_call_arguments():
+    """
+    Feature: ``diff`` dispatch argument preservation.
+    Description: Call ``diff`` with default, positional and keyword arguments.
+    Expectation: The hook receives the same args and kwargs as the original call.
+    """
+    x = TorchFunctionTensor(msa.tensor([1, 3, 2], dtype=msa.int64))
+
+    def check(call, expected_func, expected_args, expected_kwargs):
+        TorchFunctionTensor.calls.clear()
+        result = call()
+        assert isinstance(result, TorchFunctionTensor)
+        np.testing.assert_array_equal(result._local_tensor.asnumpy(), [2, -1])
+        assert len(TorchFunctionTensor.calls) == 1
+        func, types, args, kwargs = TorchFunctionTensor.calls[0]
+        assert func is expected_func
+        assert types == (TorchFunctionTensor,)
+        assert len(args) == len(expected_args)
+        for actual, expected in zip(args, expected_args):
+            if isinstance(expected, msa.Tensor):
+                assert actual is expected
+            else:
+                assert actual == expected
+        assert kwargs == expected_kwargs
+
+    check(lambda: msa.diff(x), msa.diff, (x,), {})
+    check(lambda: msa.diff(x, 1, -1), msa.diff, (x, 1, -1), {})
+    check(lambda: msa.diff(x, n=1, dim=-1), msa.diff, (x,), {"n": 1, "dim": -1})
+    check(lambda: msa.diff(input=x), msa.diff, (), {"input": x})
+    check(lambda: x.diff(), msa.Tensor.diff, (x,), {})
+    check(lambda: x.diff(1, -1), msa.Tensor.diff, (x, 1, -1), {})
+    check(lambda: x.diff(n=1, dim=-1), msa.Tensor.diff, (x,), {"n": 1, "dim": -1})
+
+
+def test_diff_dispatches_out_subclass():
+    """
+    Feature: ``diff`` dispatch with an output subclass.
+    Description: Pass a ``__torch_function__`` subclass as ``out`` with a plain input tensor.
+    Expectation: The hook receives the diff call with the raw ``out`` argument.
+    """
+    x = msa.tensor([1, 3, 2], dtype=msa.int64)
+    out_local = msa.tensor([0, 0], dtype=msa.int64)
+    out = TorchFunctionTensor(out_local)
+    TorchFunctionTensor.calls.clear()
+
+    result = msa.diff(x, out=out)
+
+    assert len(TorchFunctionTensor.calls) == 1
+    func, types, args, kwargs = TorchFunctionTensor.calls[0]
+    assert func is msa.diff
+    assert types == (TorchFunctionTensor,)
+    assert len(args) == 1 and args[0] is x
+    assert kwargs == {"out": out}
+    assert isinstance(result, TorchFunctionTensor)
+    np.testing.assert_array_equal(out_local.asnumpy(), [2, -1])
+
+
+def test_diff_validates_argument_types_before_dispatch():
+    """
+    Feature: ``diff`` argument type validation order.
+    Description: Pass invalid argument types to ``diff`` on a ``__torch_function__`` subclass.
+    Expectation: Torch rejects them before invoking the protocol hook.
+    """
+    x = TorchFunctionTensor(msa.tensor([1, 3, 2], dtype=msa.int64))
+    for kwargs in ({"out": [0, 0]}, {"n": 1.5}, {"dim": 1.0}, {"prepend": [0]}):
+        TorchFunctionTensor.calls.clear()
+        with pytest.raises(TypeError):
+            msa.diff(x, **kwargs)
+        assert not TorchFunctionTensor.calls
+
+
+def test_diff_only_override_subclass_executes():
+    """
+    Feature: Subclass overriding only ``torch.diff`` dispatch.
+    Description: Call module-level and method ``diff`` on a diff-only override subclass.
+    Expectation: All call forms delegate through the diff hook and return subclass outputs.
+    """
+    x = DiffOnlyTensor(msa.tensor([1, 3, 2], dtype=msa.int64))
+    calls = (
+        lambda: msa.diff(x),
+        lambda: msa.diff(x, 1, -1),
+        lambda: msa.diff(x, n=1, dim=-1),
+        lambda: x.diff(),
+        lambda: x.diff(1, -1),
+        lambda: x.diff(n=1, dim=-1),
+    )
+    DiffOnlyTensor.calls.clear()
+    for call in calls:
+        result = call()
+        assert isinstance(result, DiffOnlyTensor)
+        np.testing.assert_array_equal(result._local_tensor.asnumpy(), [2, -1])
+    assert len(DiffOnlyTensor.calls) == len(calls)
+    assert all(func in (msa.diff, msa.Tensor.diff)
+               for func, _, _, _ in DiffOnlyTensor.calls)
 
 
 def test_disable_subclass_context_keeps_dispatch_bridge():

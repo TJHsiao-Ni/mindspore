@@ -1,5 +1,8 @@
 """other op"""
 import copy
+import inspect
+import numbers
+
 import msadapter
 import numpy as np
 import mindspore
@@ -9,6 +12,7 @@ from mindspore.common.type_promotion import can_cast
 from mindspore.ops._primitive_cache import _get_cache_prim
 
 from ..configs import use_pyboost, on_orange_pi, HAS_OP_PLUGIN, use_native_view, use_mint_pynative
+from ..overrides import handle_torch_function, has_torch_function
 from .reduction import any
 from .comparison import eq
 from ._inner import call_ms_func, _copy_out
@@ -184,6 +188,55 @@ def diag(input, diagonal=0):
 # diagonal
 
 # diff
+_DIFF_INT_DTYPES = (mindspore.int8, mindspore.int16, mindspore.int32, mindspore.int64,
+                    mindspore.uint8, mindspore.uint16, mindspore.uint32, mindspore.uint64)
+
+
+def _diff_is_int_scalar(value):
+    """Return whether ``value`` is an integer or an integer scalar tensor."""
+    if isinstance(value, (bool, np.bool_)):
+        return False
+    if isinstance(value, numbers.Integral):
+        return True
+    if isinstance(value, mindspore.Tensor) and value.shape == ():
+        return value.dtype in _DIFF_INT_DTYPES
+    return False
+
+
+def _diff_arg_type_name(value):
+    """Return the public type name used in ``diff`` argument errors."""
+    if isinstance(value, mindspore.Tensor):
+        return "Tensor"
+    return type(value).__name__
+
+
+def _diff_bind_module(input, n=1, dim=-1, prepend=None, append=None, *, out=None):
+    """Bind the public module-level ``diff`` arguments."""
+    return input, n, dim, prepend, append, out
+
+
+def _diff_bind_method(self, n=1, dim=-1, prepend=None, append=None):
+    """Bind the public ``Tensor.diff`` arguments."""
+    return self, n, dim, prepend, append, None
+
+
+def _diff_validate_types(input_tensor, n, dim, prepend, append, out):
+    """Validate argument types before protocol dispatch like Torch."""
+    if not isinstance(input_tensor, mindspore.Tensor):
+        raise TypeError(
+            f"diff(): argument 'input' (position 1) must be Tensor, not {type(input_tensor).__name__}")
+    if not _diff_is_int_scalar(n):
+        raise TypeError(f"diff(): argument 'n' must be int, not {_diff_arg_type_name(n)}")
+    if not _diff_is_int_scalar(dim):
+        raise TypeError(f"diff(): argument 'dim' must be int, not {_diff_arg_type_name(dim)}")
+    for name, value in (("prepend", prepend), ("append", append)):
+        if value is not None and not isinstance(value, mindspore.Tensor):
+            raise TypeError(
+                f"diff(): argument '{name}' must be Tensor, not {type(value).__name__}")
+    if out is not None and not isinstance(out, mindspore.Tensor):
+        raise TypeError(f"diff(): argument 'out' must be Tensor, not {type(out).__name__}")
+
+
 def _diff_requires_grad(tensor):
     """Return whether ``tensor`` tracks gradients."""
     if not isinstance(tensor, mindspore.Tensor):
@@ -256,15 +309,34 @@ def _diff_impl(input, n=1, dim=-1, prepend=None, append=None, out=None):
     return _diff_out_copy(out, result, zero_order)
 
 
-def diff(input, n=1, dim=-1, prepend=None, append=None, *, out=None):
+def _diff_dispatch(func, args, kwargs, *, method=False):
+    """Dispatch ``__torch_function__`` at the API boundary and run ``diff``."""
+    if method:
+        canonical = _diff_bind_method(*args, **kwargs)
+    else:
+        canonical = _diff_bind_module(*args, **kwargs)
+    input_tensor, n, dim, prepend, append, out = canonical
+    _diff_validate_types(input_tensor, n, dim, prepend, append, out)
+    relevant_args = (args, kwargs)
+    if has_torch_function(relevant_args):
+        return handle_torch_function(func, relevant_args, *args, **kwargs)
+    return _diff_impl(input_tensor, n, dim, prepend, append, out=out)
+
+
+def diff(*args, **kwargs):
     """Compute the n-th forward difference along ``dim``.
 
     Torch-compatible implementation of ``torch.diff``. ``__torch_function__``
-    subclasses are dispatched by the MindSpore core bridge as the underlying
-    core operations execute. The module-level API supports ``out`` like Torch,
-    while ``Tensor.diff`` keeps Torch's method signature without ``out``.
+    subclasses are dispatched at this API boundary with the original call
+    arguments; ``__torch_dispatch__`` subclasses observe the decomposed core
+    operations through the MindSpore core bridge. The module-level API supports
+    ``out`` like Torch, while ``Tensor.diff`` keeps Torch's method signature
+    without ``out``.
     """
-    return _diff_impl(input, n, dim, prepend, append, out=out)
+    return _diff_dispatch(diff, args, kwargs)
+
+
+diff.__signature__ = inspect.signature(_diff_bind_module)
 
 # einsum
 
